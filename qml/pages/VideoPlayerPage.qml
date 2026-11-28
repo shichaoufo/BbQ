@@ -828,6 +828,13 @@ Rectangle {
     property int lastPlayTime: 0          // 单位：毫秒
     property string lastPlayCid: ""
     property bool _historyRestored: false
+    // 番剧/影视：已为哪个 cid 发过进度请求（videoDetailReady 可能来两次，去重）
+    property string _detailCid: ""
+    // 番剧/影视的续播位置（毫秒）。权威来源是 season 详情里的
+    // result.user_status.progress.last_time（单位秒），由 C++ 转成毫秒放在
+    // videoDetailReady 的 lastPlayTime 里。它必须绕过 loadData 的
+    // "_pendingSeek = 0" 重置，所以单独存一份，loadData 里再灌回去。
+    property int _pgcResumeMs: 0
     property int _lastReportedProgress: -1
     // 弹幕请求去重：记录上一次请求弹幕的 CID 和是否还在请求中
     property string _lastReqDanmakuCid: ""
@@ -2428,6 +2435,10 @@ Rectangle {
         pageRoot.historyReported = false
         pageRoot.lastPlayTime = 0
         pageRoot.lastPlayCid = ""
+        // 注意：**不要**在这里重置 _detailCid。loadData 每次（含切集）都会跑，
+        // 清掉它会让同一次打开里重复发进度请求，而第二次请求会把第一次刚拿到的
+        // _pendingSeek 清成 0（进度就恢复不了）。去重靠 cid 变化即可：
+        // 同一集 _detailCid == cid 跳过；切集 cid 变了自然会重新请求。
         // 空降助手状态复位（换视频后旧片段立即失效）
         pageRoot.sponsorSegments = []
         pageRoot._sponsorFetchedKey = ""
@@ -2438,6 +2449,17 @@ Rectangle {
         pageRoot._historyRestored = false
         pageRoot._lastReportedProgress = -1
         pageRoot._pendingSeek = 0
+        // 番剧/影视续播：_pendingSeek 刚被清 0，这里把 season 详情带来的进度
+        // （user_status.progress，秒→毫秒）灌回去，交给 fileLoaded 后的
+        // pendingSeekTimer 去 seek。普通视频走 _pgcResumeMs == 0，不生效。
+        if (pageRoot._pgcResumeMs > 0) {
+            pageRoot._pendingSeek = pageRoot._pgcResumeMs
+            pageRoot.lastPlayTime = pageRoot._pgcResumeMs
+            pageRoot._historyRestored = false
+            // 立刻清零：同一个页面实例后续若切到普通视频，不能让这集的进度
+            // 又灌给新视频（本集再触发 loadData 时 videoDetailReady 会重新赋）
+            pageRoot._pgcResumeMs = 0
+        }
         pageRoot.playbackRetryCount = 0
         pageRoot._audioLossRetries = 0
         pageRoot._lastAudioLossAt = 0
@@ -3940,6 +3962,43 @@ Rectangle {
                 }
 
                 pageRoot.seasonId = detail.seasonId || ""
+
+                // ===== PGC 续播位置（主路径）=====
+                // 番剧/影视的观看进度**不在** player 接口里，而是随 season 详情
+                // 下发的 result.user_status.progress（last_ep_id + last_time 秒）。
+                // C++ 的 parseSeasonDetail 已把它转成毫秒、且只在
+                // "last_ep_id == 当前集" 时才写进 detail.lastPlayTime。
+                // 必须存到独立属性：紧接着的 loadData() 会把 _pendingSeek 清 0。
+                pageRoot._pgcResumeMs = detail.lastPlayTime || 0
+
+                // 番剧/影视的历史播放进度：这条分支下面就直接 return 了，走不到
+                // 普通视频那段的 getPlayerDetail，所以必须在这里单独问一次。
+                // 而且 PGC 的进度按 ep 存 —— 只传 aid+cid 会被当 UGC 处理、
+                // last_play_time 恒为 0，表现就是"番剧打开永远从头播"，
+                // 必须带 ep_id（见 PlayUrlManager::getPlayerDetailForBangumi）。
+                // 同一个 cid 只问一次：season 详情 / getVideoUrlByBvid 可能各触发
+                // 一次 videoDetailReady，重复请求没有意义。
+                // 只要求 cid + epId：PGC 的 ep 不一定带 aid（有的为空，有的被解析
+                // 成 "0"），拿 aid 当门槛会直接跳过请求 —— 2026-11-28 实测日志里
+                // 连一条 getPlayerDetailForBangumi 都没有，就是卡在这个条件上。
+                if (pageRoot.cid !== "" && pageRoot.epId !== ""
+                        && pageRoot._detailCid !== pageRoot.cid) {
+                    pageRoot._detailCid = pageRoot.cid
+                    pageRoot.lastPlayTime = 0
+                    pageRoot.lastPlayCid = ""
+                    pageRoot._historyRestored = false
+                    pageRoot._pendingSeek = 0
+                    // 把接口类型也打出来（function / undefined）：万一 C++ 没重新构建，
+                    // 这里会是 undefined，不用再猜"为什么没有 PlayUrlManager 日志"
+                    // aid 只打印、不传参：番剧侧它可能是 season_id 那种假值
+                    //（实测 115293582199415），传上去会让接口按 UGC 解析
+                    console.warn("[DIAG][VideoPlayerPage] bangumi progress request cid:",
+                                 pageRoot.cid, "epId:", pageRoot.epId,
+                                 "seasonId:", pageRoot.seasonId, "aid(info only):", pageRoot.aid,
+                                 "api:", typeof PlayUrlManager.getPlayerDetailForBangumi)
+                    PlayUrlManager.getPlayerDetailForBangumi(pageRoot.cid, pageRoot.epId,
+                                                              pageRoot.seasonId)
+                }
 
                 // 不在此设置 loadingBvid，让 loadData 正常执行并设置
                 // 当设置真实 bvid 时，onBvidChanged 会触发 loadData()

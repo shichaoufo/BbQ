@@ -12,6 +12,7 @@
 #include <QSslConfiguration>
 #include <QSslSocket>
 #include <QSet>
+#include <QStringList>
 #include <QRandomGenerator>
 #include <QDebug>
 #include <QTimer>
@@ -2728,15 +2729,49 @@ void PlayUrlManager::getPlayerDetail(const QString &aid, const QString &cid, con
     getPlayerDetailImpl(aid, cid, bvid, false, /*useLegacyEndpoint=*/false);
 }
 
+// 番剧/影视（PGC）：观看进度按 ep 存，必须带 ep_id 才能拿到 last_play_time。
+//
+// **aid / bvid 一律不传**。2026-11-28 日志实测：番剧详情里的 aid 会拿到
+// season_id 那种 19 位大数（`aid: 115293582199415`），传上去服务端按 UGC
+// 解析、恒返 0 进度；bvid 那侧是 `bangumi_<epId>` 的假值，同样不能用。
+// PGC 定位一集只需要 cid + ep_id（season_id 作辅助）。
+void PlayUrlManager::getPlayerDetailForBangumi(const QString &cid, const QString &epId,
+                                               const QString &seasonId)
+{
+    // 用 qWarning：这个项目的日志文件只收 WARN 及以上，qDebug 不会落盘，
+    // 排查"番剧进度不恢复"时正是靠这几行判断请求到底发没发、参数对不对
+    qWarning() << "[PlayUrlManager] getPlayerDetailForBangumi cid:" << cid
+               << "epId:" << epId << "seasonId:" << seasonId;
+    getPlayerDetailImpl(QString(), cid, QString(), false, /*useLegacyEndpoint=*/false,
+                        QVariantList(), epId, seasonId);
+}
+
 void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid, const QString &bvid, bool asGuest,
-                                         bool useLegacyEndpoint, const QVariantList &fallbackViewPoints)
+                                         bool useLegacyEndpoint, const QVariantList &fallbackViewPoints,
+                                         const QString &epId, const QString &seasonId)
 {
     qDebug() << "[PlayUrlManager] getPlayerDetail aid:" << aid << "cid:" << cid << "bvid:" << bvid
+             << "epId:" << epId << "seasonId:" << seasonId
              << "asGuest:" << asGuest << "legacy:" << useLegacyEndpoint;
 
-    QString params = bvid.isEmpty()
-                         ? QString("aid=%1&cid=%2").arg(aid, cid)
-                         : QString("aid=%1&cid=%2&bvid=%3").arg(aid, cid, bvid);
+    // 参数按"有值才带"拼接。番剧/影视的详情里 aid 可能**缺失**
+    //（ep 只给 cid，aid 为空或 "0"），而 aid=0 会让接口按 UGC 处理、
+    // 直接返回 0 进度，所以 0 也当空处理。
+    QStringList paramParts;
+    if (!aid.isEmpty() && aid != QLatin1String("0"))
+        paramParts << QString("aid=%1").arg(aid);
+    if (!cid.isEmpty())
+        paramParts << QString("cid=%1").arg(cid);
+    if (!bvid.isEmpty())
+        paramParts << QString("bvid=%1").arg(bvid);
+    // 番剧/影视：带上 ep_id，接口才会按 PGC 返回该集的 last_play_time；
+    // season_id 一并带上，与网页端 PGC 请求的参数形态一致
+    if (!epId.isEmpty())
+        paramParts << QString("ep_id=%1").arg(epId);
+    if (!seasonId.isEmpty())
+        paramParts << QString("season_id=%1").arg(seasonId);
+    const QString params = paramParts.join(QLatin1Char('&'));
+    qDebug() << "[PlayUrlManager] getPlayerDetail params:" << params;
 
     QString url;
     if (useLegacyEndpoint) {
@@ -2830,7 +2865,7 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
     // playurl 仍走 m_networkManager 共享池，480P 隔离不受影响
     QNetworkAccessManager *manager = new QNetworkAccessManager(this);
     QNetworkReply *reply = manager->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, manager, aid, cid, bvid, asGuest, useLegacyEndpoint, fallbackViewPoints]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, manager, aid, cid, bvid, asGuest, useLegacyEndpoint, fallbackViewPoints, epId, seasonId]() {
         // 一次性 QNAM：控制权回到事件循环后销毁（reply 是 manager 的子对象，
         // 会一起清理；lambda 内后续对 reply 的读取不受影响）
         manager->deleteLater();
@@ -2840,20 +2875,32 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
         //
         // 不再走"游客重试 wbi/v2"那一跳：实测游客请求 wbi/v2 虽然返回 200，
         // 但 subtitle 恒为空列表（无 CC 权限），纯属浪费一次往返
-        auto handleBanned = [this, aid, cid, bvid, asGuest, useLegacyEndpoint, fallbackViewPoints]() {
+        auto handleBanned = [this, aid, cid, bvid, asGuest, useLegacyEndpoint, fallbackViewPoints, epId, seasonId]() {
             if (!asGuest && !useLegacyEndpoint) {
                 qWarning() << "[PlayUrlManager] player detail banned (412), falling back to legacy /x/player/v2 (+3 hedges)";
                 // legacy 的 subtitle 会被概率性投毒（见 getPlayerDetail 注释），
                 // 3 路并发 + 主链路 1 路，单轮命中率约 97%
                 for (int i = 0; i < 3; ++i)
                     requestSubtitleListViaLegacy(aid, cid, bvid);
-                getPlayerDetailImpl(aid, cid, bvid, false, /*useLegacyEndpoint=*/true, fallbackViewPoints);
+                getPlayerDetailImpl(aid, cid, bvid, false, /*useLegacyEndpoint=*/true,
+                                    fallbackViewPoints, epId, seasonId);
             } else if (!asGuest && useLegacyEndpoint) {
                 qWarning() << "[PlayUrlManager] legacy /x/player/v2 banned (412), falling back to history/cursor";
-                getHistoryProgress(aid, cid, fallbackViewPoints);
+                // 番剧/影视没有 UGC 历史记录，history/cursor 查不到，跳过空烧请求
+                if (epId.isEmpty()) {
+                    getHistoryProgress(aid, cid, fallbackViewPoints);
+                } else {
+                    QVariantMap failDetail;
+                    failDetail["aid"] = aid;
+                    failDetail["cid"] = cid;
+                    failDetail["lastPlayTime"] = 0;
+                    failDetail["lastPlayCid"] = "";
+                    failDetail["viewPoints"] = fallbackViewPoints;
+                    emit playerDetailReady(failDetail);
+                }
             } else {
                 qWarning() << "[PlayUrlManager] player detail banned (412) even as guest, trying legacy /x/player/v2";
-                getPlayerDetailImpl(aid, cid, bvid, false, true, fallbackViewPoints);
+                getPlayerDetailImpl(aid, cid, bvid, false, true, fallbackViewPoints, epId, seasonId);
             }
         };
         int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -2937,7 +2984,12 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
             lastPlayTime = dataObj["last_play_time"].toVariant().toLongLong();
         }
         if (dataObj.contains("last_play_cid")) {
-            lastPlayCid = QString::number(dataObj["last_play_cid"].toVariant().toLongLong());
+            // 0 表示服务端没有记录（番剧/影视常见）。若原样写成 "0"，
+            // QML 侧 `lastPlayCid !== 当前cid` 会判成"上次看的是另一集"
+            // 而拒绝跳转 —— 明明有进度却不恢复。统一把 0 当空处理。
+            const qint64 lastCidRaw = dataObj["last_play_cid"].toVariant().toLongLong();
+            if (lastCidRaw > 0)
+                lastPlayCid = QString::number(lastCidRaw);
         }
         detail["lastPlayTime"] = lastPlayTime;
         detail["lastPlayCid"] = lastPlayCid;
@@ -3079,7 +3131,8 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
         }
 
         qDebug() << "[PlayUrlManager] playerDetail:" << "lastPlayTime=" << lastPlayTime
-                 << "lastPlayCid=" << lastPlayCid;
+                 << "lastPlayCid=" << lastPlayCid
+                 << "epId=" << epId << "legacy=" << useLegacyEndpoint;
 
         // 游客态短路（2026-10-17 优化）：last_play_time 只对带登录 Cookie 的
         // 请求返回，未登录时它恒为 0。此时下面的 legacy 重试 + history/cursor
@@ -3101,7 +3154,7 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
         // emit 把 QML 侧章节覆盖为空。legacy 路径自身除外，防止循环重试
         if (lastPlayTime == 0 && !useLegacyEndpoint) {
             qDebug() << "[PlayUrlManager] no progress (guest-degraded?), trying legacy /x/player/v2 with cookies";
-            getPlayerDetailImpl(aid, cid, bvid, false, true, viewPointsList);
+            getPlayerDetailImpl(aid, cid, bvid, false, true, viewPointsList, epId, seasonId);
             reply->deleteLater();
             return;
         }
@@ -3112,6 +3165,14 @@ void PlayUrlManager::getPlayerDetailImpl(const QString &aid, const QString &cid,
         // 页同源，登录态数据最可靠）。history/cursor 不会再回调
         // getPlayerDetailImpl，链路在此终结，无循环风险
         if (lastPlayTime == 0 && useLegacyEndpoint) {
+            // 番剧/影视：进度不在 UGC 历史里，history/cursor 翻 5 页也查不到，
+            // 白烧请求，直接按 0 进度收尾（下次仍可手动拖，只是不自动恢复）
+            if (!epId.isEmpty()) {
+                qDebug() << "[PlayUrlManager] bangumi still no progress, skip history/cursor fallback";
+                emit playerDetailReady(detail);
+                reply->deleteLater();
+                return;
+            }
             qDebug() << "[PlayUrlManager] legacy /x/player/v2 still no progress, falling back to history/cursor";
             getHistoryProgress(aid, cid, viewPointsList);
             reply->deleteLater();
@@ -6613,6 +6674,29 @@ void PlayUrlManager::parseSeasonDetail(const QJsonObject &dataObj, VideoDetail &
                  << "cid:" << detail.cid;
     }
     
+    // ===== PGC 观看进度（登录态）=====
+    // 番剧/影视的续播位置**不在** /x/player/v2 里（那是 UGC 的进度），而是随
+    // season 详情一起下发的 result.user_status.progress：
+    //   last_ep_id : 上次看的剧集（十进制 ep_id）
+    //   last_time  : 上次看到的位置，**单位是秒**（-1 / 0 表示从头）
+    // 只有 last_ep_id 与当前集一致才恢复 —— 否则上次看的是别的集，不该跳。
+    // 这里把秒转成毫秒写进 lastPlayTime，QML 侧复用普通视频那条恢复链路。
+    {
+        const QJsonObject userStatus = dataObj.value("user_status").toObject();
+        const QJsonObject progObj = userStatus.value("progress").toObject();
+        const qint64 lastEpId = progObj.value("last_ep_id").toVariant().toLongLong();
+        const qint64 lastTimeSec = progObj.value("last_time").toVariant().toLongLong();
+        // qWarning：日志文件只收 WARN 及以上，这是判断"服务端到底有没有进度"的依据
+        qWarning() << "[PlayUrlManager] pgc progress last_ep_id:" << lastEpId
+                   << "last_time(sec):" << lastTimeSec
+                   << "curEpId:" << detail.epId << "cid:" << detail.cid;
+        if (lastTimeSec > 0 && lastEpId > 0
+            && QString::number(lastEpId) == detail.epId) {
+            detail.lastPlayTime = static_cast<int>(lastTimeSec * 1000);
+            detail.lastPlayCid = detail.cid;
+        }
+    }
+
     qDebug() << "[PlayUrlManager] parseSeasonDetail done - epId:" << detail.epId 
              << "bvid:" << detail.bvid
              << "cid:" << detail.cid << "seasonType:" << detail.seasonType;

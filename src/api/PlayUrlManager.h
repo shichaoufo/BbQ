@@ -418,6 +418,17 @@ public:
     // 获取视频分P详情（含历史播放进度与分段章节）
     Q_INVOKABLE void getPlayerDetail(const QString &aid, const QString &cid, const QString &bvid);
 
+    // 番剧/影视（PGC）的同一件事：**观看进度按 ep 存**，player 接口只有带上
+    // ep_id 才会按 PGC 取该集的 last_play_time；只传 aid+cid 会被当 UGC 处理
+    // 而恒返回 0（表现为"番剧/影视打开永远从头播"）。
+    //
+    // **刻意不接受 aid/bvid**：实测番剧详情里的 aid 不可靠（2026-11-28 日志里
+    // 拿到的是 season_id 那种 19 位大数 115293582199415），传上去接口照样按
+    // UGC 解析、返 0 进度；bvid 那侧也是 bangumi_<epId> 的假值。PGC 定位一集
+    // 只需要 cid + ep_id，season_id 作辅助。
+    Q_INVOKABLE void getPlayerDetailForBangumi(const QString &cid, const QString &epId,
+                                               const QString &seasonId = QString());
+
     // 获取视频分P列表（/x/player/pagelist 接口，作为主接口的补充）
     Q_INVOKABLE void getVideoPageList(const QString &aid, const QString &bvid, const QString &currentCid = QString());
 
@@ -452,9 +463,13 @@ public:
     // 头+登录 Cookie）：wbi/v2 被 412 风控时的备选路径，同样返回 last_play_time。
     // fallbackViewPoints：调用链上游（游客 wbi/v2）已解析的章节，响应缺
     // view_points 字段时沿用，避免降级 emit 把 QML 侧章节覆盖为空
+    // epId / seasonId：番剧/影视用（进度按 ep 存），普通视频留空；
+    // 降级 / 重试链全程透传
     void getPlayerDetailImpl(const QString &aid, const QString &cid, const QString &bvid, bool asGuest,
                              bool useLegacyEndpoint = false,
-                             const QVariantList &fallbackViewPoints = QVariantList());
+                             const QVariantList &fallbackViewPoints = QVariantList(),
+                             const QString &epId = QString(),
+                             const QString &seasonId = QString());
 
     // 只用 legacy /x/player/v2 补取字幕列表（wbi/v2 端点对已登录用户
     // 也可能返回空 subtitles）。不影响主链路，失败只是不发信号

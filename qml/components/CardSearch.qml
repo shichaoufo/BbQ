@@ -30,6 +30,16 @@ Item {
     // 动画尾段会掉帧成慢动作；错开后再搜，同样的 250ms 就能跑满帧。
     property int initialSearchDelay: 250
 
+    // 本牌内部是否压着一层"全屏覆盖层"（目前只有直播播放器）。
+    //
+    // 直播不是牌堆里的牌，它直接盖在搜索结果页内部（SearchResultPage.liveVisible），
+    // 所以打开直播时 GlobalState.topCard 依然是 "search"。而下面那层"右键关牌"的
+    // MouseArea 是 z:100，压在 container(z:0) 之上 —— 直播开着的时候右键会先命中
+    // 它，一次右键把**搜索牌**和正在播的直播一起关掉（现象就是"关掉直播，搜索
+    // 结果页也没了"）。这里把它暴露出来，右键层在覆盖层打开时让位，右键便落到
+    // 直播页自己的 playerHoverArea 上，只关直播、露出搜索结果页。
+    readonly property bool _innerOverlayOpen: loader.item ? loader.item.liveVisible === true : false
+
     // 结果页自带 FluFrame 的 5px 外边距，边角会透出底下的牌，垫一层不透明底色
     Rectangle {
         anchors.fill: parent
@@ -63,7 +73,9 @@ Item {
     MouseArea {
         anchors.fill: parent
         z: 100
-        enabled: card.opened && GlobalState.topCard === "search"
+        // 直播等页内覆盖层打开时让位（见上面 _innerOverlayOpen）：
+        // 否则右键会越过直播页，把整个搜索牌关掉
+        enabled: card.opened && GlobalState.topCard === "search" && !card._innerOverlayOpen
         acceptedButtons: Qt.RightButton
         onPressed: function(mouse) {
             if (mouse.button !== Qt.RightButton) return
